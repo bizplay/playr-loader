@@ -20,6 +20,19 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
 
+:: tests\run_tests.cmd passes --call and a label, then returns before the player starts.
+:: A normal start clears those switches and continues at :PLAYR_MAIN.
+if /i not "%~1"=="--call" goto :PLAYR_MAIN
+set "PLAYR_UNDER_TEST=1"
+call %2 %3 %4 %5 %6 %7 %8 %9
+set "PLAYR_RC=!errorlevel!"
+call :WRITE_TEST_RESULT
+exit /b !PLAYR_RC!
+
+:PLAYR_MAIN
+set "PLAYR_UNDER_TEST="
+set "PLAYR_TEST_FORCE_BROWSER_STATE="
+
 if not DEFINED IS_MINIMIZED (
   set "IS_MINIMIZED=1"
   start "" /min "%~dpnx0" %*
@@ -28,11 +41,11 @@ if not DEFINED IS_MINIMIZED (
 
 :: Prevent a second Task Scheduler / manual start from running another watchdog
 :: alongside this one (that would launch browsers in a tight duplicate loop).
-:: mkdir is atomic: only the first instance succeeds. After a hard kill the folder
+:: Creating the lock directory is atomic: only the first instance succeeds. After a hard kill the folder
 :: can remain; delete it manually if a new start exits immediately:
 ::   rmdir "%TEMP%\playr_multiscreen_watchdog.lockdir"
 set "playr_watchdog_lockdir=%TEMP%\playr_multiscreen_watchdog.lockdir"
-mkdir "%playr_watchdog_lockdir%" 2>nul
+call :ACQUIRE_WATCHDOG_LOCK
 if errorlevel 1 (
   echo Playr multi-screen watchdog lock in use ^(%playr_watchdog_lockdir%^); exiting.
   echo If no Playr watchdog should be running, delete that folder and start again.
@@ -44,9 +57,7 @@ if errorlevel 1 (
 ::
 set "playr_log=%TEMP%\playr_startup.log"
 :: Rotate log when it grows beyond 1 MB
-if exist "%playr_log%" (
-  for %%F in ("%playr_log%") do if %%~zF geq 1048576 del "%playr_log%"
-)
+call :ROTATE_LOG_IF_NEEDED
 echo.>> "%playr_log%"
 call :LOG "===== StartChromeOnMultipleScreens ====="
 call :LOG "Script: %~f0"
@@ -54,13 +65,8 @@ call :LOG "Script: %~f0"
 :: %USERPROFILE% points to your personal profile directory, that usually can be found
 :: at C:\Users\<your user name>
 ::
-set "playr_loader_desktop=%USERPROFILE%\Desktop\playr_loader.html"
-set "playr_loader_onedrive=%USERPROFILE%\OneDrive\Desktop\playr_loader.html"
-if exist "%playr_loader_desktop%" (
-  set "playr_loader_file=%playr_loader_desktop%"
-) else if exist "%playr_loader_onedrive%" (
-  set "playr_loader_file=%playr_loader_onedrive%"
-) else (
+call :RESOLVE_LOADER_FILE
+if errorlevel 1 (
   call :LOG "ERROR: playr_loader.html not found at:"
   call :LOG "  %playr_loader_desktop%"
   call :LOG "  %playr_loader_onedrive%"
@@ -99,22 +105,12 @@ set "user3=Screen3"
 set "device_id="
 set "defined=false"
 for /f "tokens=3" %%a in ('REG QUERY HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Cryptography /v MachineGuid ^| findstr /ri "REG_SZ"') do set "device_id=%%a"
-set "device_id=%device_id: =%"
-
 :: Plan B - hardware UUID via PowerShell (replaces deprecated wmic)
 :: Done in a subroutine (not a nested for /f `"%powershell_exe%" ...`) to avoid the cmd /c
 :: outer-quote-stripping bug that yields "syntax of the filename ... is incorrect".
+call :ACCEPT_DEVICE_ID
 if not defined device_id call :RESOLVE_DEVICE_ID_VIA_POWERSHELL
-
-if defined device_id (
-  set "device_id=!device_id:~0,36!"
-  set "defined=true"
-)
-if "%device_id%" == "00000000-0000-0000-0000-000000000000" set "defined=false"
-if /i "%device_id:~0,4%" == "wmic" set "defined=false"
-if /i "%device_id%" == "UUID" set "defined=false"
-if "%device_id%" == "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" set "defined=false"
-if "%device_id%" == "00020003-0004-0005-0006-000700080009" set "defined=false"
+call :ACCEPT_DEVICE_ID
 if "%defined%" == "true" goto DEVICE_ID_DEFINED
 
 :: Plan C - MAC fallback (getmac CSV, locale-independent)
@@ -140,29 +136,7 @@ set "no_nagging_options=--disable-features=SameSiteByDefaultCookies,CookiesWitho
 set "playr_profile_dir=%LOCALAPPDATA%\PlayrBrowserProfile"
 if not exist "%playr_profile_dir%" mkdir "%playr_profile_dir%"
 
-:: Find browser: Chrome -> Chromium -> Edge -> Internet Explorer (legacy fallback)
-:: Expand Program Files (x86) once; use pf86 in paths and !browser_executable! inside ( ) blocks.
-::
-set "pf86=%ProgramFiles(x86)%"
-set "browser_executable="
-
-:: Prefer Chrome
-if exist "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe" set "browser_executable=%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
-if not defined browser_executable if exist "%pf86%\Google\Chrome\Application\chrome.exe" set "browser_executable=%pf86%\Google\Chrome\Application\chrome.exe"
-if not defined browser_executable if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "browser_executable=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
-
-:: Then Chromium
-if not defined browser_executable if exist "%LOCALAPPDATA%\Chromium\Application\chrome.exe" set "browser_executable=%LOCALAPPDATA%\Chromium\Application\chrome.exe"
-if not defined browser_executable if exist "%pf86%\Chromium\chrome.exe" set "browser_executable=%pf86%\Chromium\chrome.exe"
-if not defined browser_executable if exist "%ProgramFiles%\Chromium\chrome.exe" set "browser_executable=%ProgramFiles%\Chromium\chrome.exe"
-
-:: Then Edge (Chromium-based on supported Windows versions)
-if not defined browser_executable if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "browser_executable=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
-if not defined browser_executable if exist "%pf86%\Microsoft\Edge\Application\msedge.exe" set "browser_executable=%pf86%\Microsoft\Edge\Application\msedge.exe"
-
-:: Last resort: Internet Explorer (legacy Windows only)
-if not defined browser_executable if exist "%pf86%\Internet Explorer\iexplore.exe" set "browser_executable=%pf86%\Internet Explorer\iexplore.exe"
-if not defined browser_executable if exist "%ProgramFiles%\Internet Explorer\iexplore.exe" set "browser_executable=%ProgramFiles%\Internet Explorer\iexplore.exe"
+call :RESOLVE_BROWSER_EXECUTABLE
 
 if not defined browser_executable (
   call :LOG "ERROR: No supported browser found"
@@ -192,11 +166,7 @@ set "screen_position1=50,20"
 set "screen_position2=2000,20"
 set "screen_position3=4000,20"
 
-set "replace=%%20"
-set "playr_loader_file_normalized=%playr_loader_file: =!replace!%"
-set "app_url1=file:///%playr_loader_file_normalized%?channel=%channel1%"
-set "app_url2=file:///%playr_loader_file_normalized%?channel=%channel2%"
-set "app_url3=file:///%playr_loader_file_normalized%?channel=%channel3%"
+call :BUILD_MULTI_APP_URLS
 call :LOG "URL1: !app_url1!"
 call :LOG "URL2: !app_url2!"
 call :LOG "URL3: !app_url3!"
@@ -264,20 +234,7 @@ if not "!curl_errorlevel!"=="0" (
     call :LOG "Watchdog - WARNING: curl returned no response file"
   )
 )
-:: remove html/json tag/structure non-word characters
-set "response=%response:<=%"
-set "response=%response:>=%"
-set "response=%response:!=%"
-set "response=%response:/=%"
-set "response=%response:[=%"
-set "response=%response:]=%"
-set "response=%response:{=%"
-set "response=%response:}=%"
-if defined response (
-  set "watchdog_response=%response:~0,1%"
-) else (
-  set "watchdog_response=2"
-)
+call :SANITIZE_WATCHDOG_RESPONSE
 if "%reboot_command%"=="%watchdog_response%" (
   call :LOG "Reboot command received from server"
   :: Clear the single-instance lock so the logon auto-start after reboot can create a new one.
@@ -338,13 +295,17 @@ exit /b 0
 :: respawns browsers about once per second. ping -n is reliable in those contexts.
 :: "Missing operand" is avoided by validating that the argument is a positive integer
 :: before any set /a or numeric IF.
+call :COMPUTE_PING_COUNT %~1
+ping -n !playr_ping_count! 127.0.0.1 >nul 2>nul
+exit /b 0
+
+:COMPUTE_PING_COUNT
 set "playr_wait_secs=%~1"
 if not defined playr_wait_secs set "playr_wait_secs=1"
 echo !playr_wait_secs!| findstr /r "^[1-9][0-9]*$" >nul
 if errorlevel 1 set "playr_wait_secs=1"
 set /a "playr_ping_count=playr_wait_secs+1"
 if !playr_ping_count! LSS 2 set "playr_ping_count=2"
-ping -n !playr_ping_count! 127.0.0.1 >nul 2>nul
 exit /b 0
 
 :RESOLVE_POWERSHELL_EXE
@@ -392,19 +353,18 @@ call :RESOLVE_POWERSHELL_EXE
 :: a trailing quote -> "The filename, directory name, or volume label syntax is incorrect".
 :: Instead redirect PowerShell stdout to a temp file (CMD does the redirect = ANSI text)
 :: and read it back.
+set "playr_encode_tmp=%TEMP%\playr_device_id_encoded.txt"
+if defined PLAYR_UNDER_TEST set "playr_encode_tmp=%TEMP%\playr_device_id_encoded.under_test.txt"
 if defined powershell_exe (
-  "%powershell_exe%" -NoProfile -Command "[uri]::EscapeDataString($env:DEVICE_ID)" > "%TEMP%\playr_device_id_encoded.txt" 2>nul
-  if exist "%TEMP%\playr_device_id_encoded.txt" (
-    for /f "usebackq delims=" %%U in ("%TEMP%\playr_device_id_encoded.txt") do set "device_id_encoded=%%U"
-    del "%TEMP%\playr_device_id_encoded.txt" /Q >nul 2>nul
+  "%powershell_exe%" -NoProfile -Command "[uri]::EscapeDataString($env:DEVICE_ID)" > "!playr_encode_tmp!" 2>nul
+  if exist "!playr_encode_tmp!" (
+    for /f "usebackq delims=" %%U in ("!playr_encode_tmp!") do set "device_id_encoded=%%U"
+    del "!playr_encode_tmp!" /Q >nul 2>nul
     exit /b 0
   )
 )
 :: Fallback when PowerShell is unavailable: encode characters that break URL paths
-set "device_id_encoded=%device_id%"
-set "device_id_encoded=!device_id_encoded:;=%%3B!"
-set "device_id_encoded=!device_id_encoded::=%%3A!"
-set "device_id_encoded=!device_id_encoded: =%%20!"
+call :ENCODE_DEVICE_ID_FALLBACK
 exit /b 0
 
 :LAUNCH_PLAYR_BROWSERS
@@ -545,6 +505,10 @@ exit /b 0
 :IS_PLAYR_BROWSER_RUNNING
 :: Sets playr_browser_running=1 when our shared Playr user-data-dir is in use.
 set "playr_browser_running=0"
+if defined PLAYR_UNDER_TEST if defined PLAYR_TEST_FORCE_BROWSER_STATE (
+  set "playr_browser_running=!PLAYR_TEST_FORCE_BROWSER_STATE!"
+  exit /b 0
+)
 set "PLAYR_PROFILE_DIR=%playr_profile_dir%"
 set "BROWSER_PROCESS=%browser_process_name%"
 call :RESOLVE_POWERSHELL_EXE
@@ -568,4 +532,125 @@ if defined wmic_exe (
 :: On a dedicated signage PC this stops endless respawns; count is NOT required to be 3.
 tasklist /FI "IMAGENAME eq %browser_process_name%" 2>nul | find /I "%browser_process_name%" >nul
 if not errorlevel 1 set "playr_browser_running=1"
+exit /b 0
+
+
+:WRITE_TEST_RESULT
+:: Dump subroutine outputs when tests\run_tests.cmd sets PLAYR_TEST_RESULT.
+if not defined PLAYR_TEST_RESULT exit /b 0
+>>"%PLAYR_TEST_RESULT%" echo device_id=!device_id!
+>>"%PLAYR_TEST_RESULT%" echo defined=!defined!
+>>"%PLAYR_TEST_RESULT%" echo device_id_encoded=!device_id_encoded!
+>>"%PLAYR_TEST_RESULT%" echo watchdog_response=!watchdog_response!
+>>"%PLAYR_TEST_RESULT%" echo response=!response!
+>>"%PLAYR_TEST_RESULT%" echo browser_executable=!browser_executable!
+>>"%PLAYR_TEST_RESULT%" echo playr_loader_file=!playr_loader_file!
+>>"%PLAYR_TEST_RESULT%" echo playr_ping_count=!playr_ping_count!
+>>"%PLAYR_TEST_RESULT%" echo playr_wait_secs=!playr_wait_secs!
+>>"%PLAYR_TEST_RESULT%" echo playr_browser_running=!playr_browser_running!
+>>"%PLAYR_TEST_RESULT%" echo app_url=!app_url!
+>>"%PLAYR_TEST_RESULT%" echo app_url1=!app_url1!
+>>"%PLAYR_TEST_RESULT%" echo app_url2=!app_url2!
+>>"%PLAYR_TEST_RESULT%" echo app_url3=!app_url3!
+>>"%PLAYR_TEST_RESULT%" echo playr_loader_file_normalized=!playr_loader_file_normalized!
+exit /b 0
+
+:ACQUIRE_WATCHDOG_LOCK
+:: errorlevel 1 when another watchdog already owns the lock directory.
+mkdir "%playr_watchdog_lockdir%" 2>nul
+if errorlevel 1 exit /b 1
+exit /b 0
+
+:RESOLVE_LOADER_FILE
+set "playr_loader_file="
+set "playr_loader_desktop=%USERPROFILE%\Desktop\playr_loader.html"
+set "playr_loader_onedrive=%USERPROFILE%\OneDrive\Desktop\playr_loader.html"
+if exist "%playr_loader_desktop%" (
+  set "playr_loader_file=%playr_loader_desktop%"
+  exit /b 0
+)
+if exist "%playr_loader_onedrive%" (
+  set "playr_loader_file=%playr_loader_onedrive%"
+  exit /b 0
+)
+exit /b 1
+
+:ROTATE_LOG_IF_NEEDED
+if exist "%playr_log%" (
+  for %%F in ("%playr_log%") do if %%~zF geq 1048576 del "%playr_log%"
+)
+exit /b 0
+
+:ACCEPT_DEVICE_ID
+:: Normalize device_id and set defined=true only for a usable id.
+if defined device_id set "device_id=%device_id: =%"
+if not defined device_id (
+  set "defined=false"
+  exit /b 0
+)
+set "device_id=!device_id:~0,36!"
+set "defined=true"
+if "%device_id%" == "00000000-0000-0000-0000-000000000000" set "defined=false"
+if /i "%device_id:~0,4%" == "wmic" set "defined=false"
+if /i "%device_id%" == "UUID" set "defined=false"
+if "%device_id%" == "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF" set "defined=false"
+if "%device_id%" == "00020003-0004-0005-0006-000700080009" set "defined=false"
+exit /b 0
+
+:RESOLVE_BROWSER_EXECUTABLE
+:: Find browser: Chrome -> Chromium -> Edge -> Internet Explorer (legacy fallback)
+:: Expand Program Files (x86) once; use pf86 in paths and !browser_executable! inside ( ) blocks.
+::
+set "pf86=%ProgramFiles(x86)%"
+set "browser_executable="
+
+:: Prefer Chrome
+if exist "%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe" set "browser_executable=%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"
+if not defined browser_executable if exist "%pf86%\Google\Chrome\Application\chrome.exe" set "browser_executable=%pf86%\Google\Chrome\Application\chrome.exe"
+if not defined browser_executable if exist "%ProgramFiles%\Google\Chrome\Application\chrome.exe" set "browser_executable=%ProgramFiles%\Google\Chrome\Application\chrome.exe"
+
+:: Then Chromium
+if not defined browser_executable if exist "%LOCALAPPDATA%\Chromium\Application\chrome.exe" set "browser_executable=%LOCALAPPDATA%\Chromium\Application\chrome.exe"
+if not defined browser_executable if exist "%pf86%\Chromium\chrome.exe" set "browser_executable=%pf86%\Chromium\chrome.exe"
+if not defined browser_executable if exist "%ProgramFiles%\Chromium\chrome.exe" set "browser_executable=%ProgramFiles%\Chromium\chrome.exe"
+
+:: Then Edge (Chromium-based on supported Windows versions)
+if not defined browser_executable if exist "%ProgramFiles%\Microsoft\Edge\Application\msedge.exe" set "browser_executable=%ProgramFiles%\Microsoft\Edge\Application\msedge.exe"
+if not defined browser_executable if exist "%pf86%\Microsoft\Edge\Application\msedge.exe" set "browser_executable=%pf86%\Microsoft\Edge\Application\msedge.exe"
+
+:: Last resort: Internet Explorer (legacy Windows only)
+if not defined browser_executable if exist "%pf86%\Internet Explorer\iexplore.exe" set "browser_executable=%pf86%\Internet Explorer\iexplore.exe"
+if not defined browser_executable if exist "%ProgramFiles%\Internet Explorer\iexplore.exe" set "browser_executable=%ProgramFiles%\Internet Explorer\iexplore.exe"
+exit /b 0
+
+:BUILD_MULTI_APP_URLS
+set "replace=%%20"
+set "playr_loader_file_normalized=%playr_loader_file: =!replace!%"
+set "app_url1=file:///%playr_loader_file_normalized%?channel=%channel1%"
+set "app_url2=file:///%playr_loader_file_normalized%?channel=%channel2%"
+set "app_url3=file:///%playr_loader_file_normalized%?channel=%channel3%"
+exit /b 0
+
+:SANITIZE_WATCHDOG_RESPONSE
+:: remove html/json tag/structure non-word characters
+set "response=%response:<=%"
+set "response=%response:>=%"
+set "response=%response:!=%"
+set "response=%response:/=%"
+set "response=%response:[=%"
+set "response=%response:]=%"
+set "response=%response:{=%"
+set "response=%response:}=%"
+if defined response (
+  set "watchdog_response=%response:~0,1%"
+) else (
+  set "watchdog_response=2"
+)
+exit /b 0
+
+:ENCODE_DEVICE_ID_FALLBACK
+set "device_id_encoded=%device_id%"
+set "device_id_encoded=!device_id_encoded:;=%%3B!"
+set "device_id_encoded=!device_id_encoded::=%%3A!"
+set "device_id_encoded=!device_id_encoded: =%%20!"
 exit /b 0
