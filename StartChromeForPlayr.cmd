@@ -27,16 +27,6 @@ if not DEFINED IS_MINIMIZED (
   exit
 )
 
-:: Prevent a second Task Scheduler / manual start from running another watchdog.
-:: After a hard kill, delete "%TEMP%\playr_single_watchdog.lockdir" if a new start exits immediately.
-set "playr_watchdog_lockdir=%TEMP%\playr_single_watchdog.lockdir"
-mkdir "%playr_watchdog_lockdir%" 2>nul
-if errorlevel 1 (
-  echo Playr watchdog lock in use ^(%playr_watchdog_lockdir%^); exiting.
-  echo If no Playr watchdog should be running, delete that folder and start again.
-  exit /b 0
-)
- 
 :: Log file for troubleshooting startup issues on signage players
 ::
 set "playr_log=%TEMP%\playr_startup.log"
@@ -190,10 +180,12 @@ rundll32 user32.dll,SetCursorPos
 ::
 call :LAUNCH_PLAYR_BROWSER
 
-:: Watchdog: remote reboot command (curl) and local browser restart loop
+:: Watchdog: remote reboot command (curl) and periodic full-screen re-assert.
+:: The browser is launched once per start of this script; it is not restarted by the
+:: watchdog. A crashed browser comes back after the next reboot or script start.
 ::
 set "watchdog_remote_poll_interval_in_sec=305"
-set "watchdog_browser_check_interval_in_sec=60"
+set "watchdog_reassert_interval_in_sec=60"
 set "watchdog_response_file=%TEMP%\playr_watchdog_response.txt"
 set "watchdog_http_status_file=%TEMP%\playr_watchdog_http_status.txt"
 set "reboot_command=1"
@@ -208,15 +200,15 @@ where curl >nul 2>nul
 if errorlevel 1 (
   set "watchdog_remote_enabled=0"
   call :LOG "WARNING: curl not found; remote reboot watchdog disabled"
-  echo WARNING: curl not found. Remote reboot disabled; browser restart loop active. See %playr_log%
+  echo WARNING: curl not found. Remote reboot disabled; full-screen re-assert loop active. See %playr_log%
 ) else (
   call :LOG "Watchdog: remote poll every %watchdog_remote_poll_interval_in_sec%s"
 )
-call :LOG "Watchdog: browser check every %watchdog_browser_check_interval_in_sec%s"
+call :LOG "Watchdog: full-screen re-assert every %watchdog_reassert_interval_in_sec%s"
 :: first wait for the player to start properly
-call :WAIT_SECONDS %watchdog_browser_check_interval_in_sec%
+call :WAIT_SECONDS %watchdog_reassert_interval_in_sec%
 
-if "%watchdog_remote_enabled%"=="0" goto BROWSER_WATCHDOG_LOOP
+if "%watchdog_remote_enabled%"=="0" goto REASSERT_ONLY_LOOP
 
 :WATCHDOG_LOOP
 :: default when the server does not respond or curl fails
@@ -260,43 +252,35 @@ if defined response (
 )
 if "%reboot_command%"=="%watchdog_response%" (
   call :LOG "Reboot command received from server"
-  :: Clear the single-instance lock so the logon auto-start after reboot can create a new one.
-  if defined playr_watchdog_lockdir if exist "%playr_watchdog_lockdir%" (
-    rmdir "%playr_watchdog_lockdir%" 2>nul
-    call :LOG "Removed watchdog lock before reboot: %playr_watchdog_lockdir%"
-  )
   echo Rebooting the device in 30 seconds...
   shutdown /r /t 30
   exit /b 0
 ) else (
   call :LOG "Watchdog - processed server response: !watchdog_response! (from '!response!'), no reboot required"
 )
-call :RESTART_BROWSER_IF_NEEDED
 call :REASSERT_PLAYR_BROWSER_TOPMOST
 call :LOG "Continuing watchdog (last server response: !watchdog_response!, HTTP !watchdog_http_status!)"
-:: Sleep until the next remote poll, but re-check the browser and re-assert the full-screen
-:: window every browser-check interval so a Windows 11 taskbar pop-up is corrected within
-:: seconds instead of only once per (much longer) remote poll interval.
+:: Sleep until the next remote poll, but re-assert the full-screen window every
+:: re-assert interval so a Windows 11 taskbar pop-up is corrected within seconds
+:: instead of only once per (much longer) remote poll interval.
 set /a "watchdog_remaining=watchdog_remote_poll_interval_in_sec"
 :WATCHDOG_REMOTE_WAIT
 if not defined watchdog_remaining set "watchdog_remaining=0"
 if !watchdog_remaining! leq 0 goto WATCHDOG_LOOP
-if !watchdog_remaining! lss !watchdog_browser_check_interval_in_sec! (
+if !watchdog_remaining! lss !watchdog_reassert_interval_in_sec! (
   call :WAIT_SECONDS !watchdog_remaining!
   set "watchdog_remaining=0"
 ) else (
-  call :WAIT_SECONDS !watchdog_browser_check_interval_in_sec!
-  set /a "watchdog_remaining-=watchdog_browser_check_interval_in_sec"
+  call :WAIT_SECONDS !watchdog_reassert_interval_in_sec!
+  set /a "watchdog_remaining-=watchdog_reassert_interval_in_sec"
 )
-call :RESTART_BROWSER_IF_NEEDED
 call :REASSERT_PLAYR_BROWSER_TOPMOST
 goto WATCHDOG_REMOTE_WAIT
 
-:BROWSER_WATCHDOG_LOOP
-call :RESTART_BROWSER_IF_NEEDED
+:REASSERT_ONLY_LOOP
 call :REASSERT_PLAYR_BROWSER_TOPMOST
-call :WAIT_SECONDS %watchdog_browser_check_interval_in_sec%
-goto BROWSER_WATCHDOG_LOOP
+call :WAIT_SECONDS %watchdog_reassert_interval_in_sec%
+goto REASSERT_ONLY_LOOP
 
 goto :eof
 
@@ -314,8 +298,8 @@ exit /b 0
 :WAIT_SECONDS
 :: Sleep %~1 seconds without relying on console stdin.
 :: Do NOT use timeout.exe here: under start /min and Task Scheduler it often fails
-:: immediately ("Input redirection is not supported"), which spins the watchdog and
-:: respawns browsers about once per second. ping -n is reliable in those contexts.
+:: immediately ("Input redirection is not supported"), which spins the watchdog loop
+:: about once per second. ping -n is reliable in those contexts.
 :: "Missing operand" is avoided by validating that the argument is a positive integer
 :: before any set /a or numeric IF.
 set "playr_wait_secs=%~1"
@@ -338,16 +322,6 @@ if not defined powershell_exe if exist "%SystemRoot%\Sysnative\WindowsPowerShell
 if not defined powershell_exe (
   for /f "delims=" %%P in ('where powershell 2^>nul') do (
     if not defined powershell_exe set "powershell_exe=%%P"
-  )
-)
-exit /b 0
-
-:RESOLVE_WMIC_EXE
-set "wmic_exe="
-if exist "%SystemRoot%\System32\wbem\WMIC.exe" set "wmic_exe=%SystemRoot%\System32\wbem\WMIC.exe"
-if not defined wmic_exe (
-  for /f "delims=" %%W in ('where wmic 2^>nul') do (
-    if not defined wmic_exe set "wmic_exe=%%W"
   )
 )
 exit /b 0
@@ -456,14 +430,8 @@ echo WScript.Quit 0
 exit /b 0
 
 :PREPARE_PLAYR_PROFILE
-:: Never touch the profile of a running browser: deleting Singleton* locks or rewriting
-:: Preferences under a live Chrome/Edge disrupts it (and can look like a random shutdown).
-:: Only clean locks / patch Preferences when the browser is confirmed NOT running.
-call :IS_PLAYR_BROWSER_RUNNING
-if "!playr_browser_running!"=="1" (
-  call :LOG "Playr browser already running; skipping profile lock cleanup / Preferences patch"
-  exit /b 0
-)
+:: Runs once per start of this script, normally right after logon when no Playr browser
+:: is using the profile yet.
 call :LOG "Preparing Playr profile before launch"
 :: Quote the path (%%~F strips quotes): %playr_profile_dir% lives under %LOCALAPPDATA%,
 :: which contains the account name and may include spaces or other special characters.
@@ -482,15 +450,6 @@ call :PREPARE_PLAYR_PROFILE
 call :LOG "Launching browser"
 start "" "%browser_executable%" %gpu_options% %persistency_options% %no_nagging_options% --user-data-dir="%playr_profile_dir%" --start-fullscreen --kiosk --app="!app_url!"
 call :LOG "Browser launch requested"
-:: Give Chrome time to create its process tree before the next "is it running?" check.
-call :WAIT_SECONDS 5
-exit /b 0
-
-:RESTART_BROWSER_IF_NEEDED
-call :IS_PLAYR_BROWSER_RUNNING
-if "!playr_browser_running!"=="1" exit /b 0
-call :LOG "WARNING: Playr browser (%browser_process_name% with profile %playr_profile_dir%) not running; restarting"
-call :LAUNCH_PLAYR_BROWSER
 exit /b 0
 
 :REASSERT_PLAYR_BROWSER_TOPMOST
@@ -506,38 +465,4 @@ if not defined powershell_exe exit /b 0
 set "PLAYR_PROFILE_DIR=%playr_profile_dir%"
 set "BROWSER_PROCESS=%browser_process_name%"
 "%powershell_exe%" -NoProfile -Command "$ErrorActionPreference='SilentlyContinue'; $q=[char]34; $sig='[DllImport('+$q+'user32.dll'+$q+')] public static extern bool SetWindowPos(IntPtr h,IntPtr a,int x,int y,int cx,int cy,uint f);'; $t=Add-Type -MemberDefinition $sig -Name PlayrWin -Namespace Playr -PassThru; $p=$env:PLAYR_PROFILE_DIR; $n=$env:BROWSER_PROCESS; Get-WmiObject Win32_Process -Filter ('Name='''+$n+'''') | Where-Object { $_.CommandLine -and $_.CommandLine.Contains($p) } | ForEach-Object { $pr=Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if($pr -and $pr.MainWindowHandle -ne 0){ [Playr.PlayrWin]::SetWindowPos($pr.MainWindowHandle,([IntPtr]-1),0,0,0,0,0x13) | Out-Null } }" >nul 2>nul
-exit /b 0
-
-:IS_PLAYR_BROWSER_RUNNING
-set "playr_browser_running=0"
-set "PLAYR_PROFILE_DIR=%playr_profile_dir%"
-set "BROWSER_PROCESS=%browser_process_name%"
-call :RESOLVE_POWERSHELL_EXE
-:: Prefer a profile-specific match (command line contains --user-data-dir / Playr profile).
-:: On many locked-down / non-elevated Windows 11 sessions Win32_Process.CommandLine is
-:: empty, so PowerShell correctly finds chrome.exe but cannot see the profile path and
-:: would report "not running". Do NOT exit in that case - fall through to wmic/tasklist.
-:: Otherwise the watchdog deletes Singleton* locks and starts another browser every cycle.
-if defined powershell_exe (
-  "%powershell_exe%" -NoProfile -Command "$p=$env:PLAYR_PROFILE_DIR; $n=$env:BROWSER_PROCESS; $f=$false; Get-CimInstance Win32_Process -Filter ('Name='''+$n+'''') -ErrorAction SilentlyContinue | ForEach-Object { if($_.CommandLine -and $_.CommandLine.IndexOf($p,[StringComparison]::OrdinalIgnoreCase) -ge 0){ $f=$true } }; if($f){exit 0}else{exit 1}" >nul 2>nul
-  set "playr_ps_detect_errorlevel=!errorlevel!"
-  if "!playr_ps_detect_errorlevel!"=="0" (
-    set "playr_browser_running=1"
-    exit /b 0
-  )
-)
-call :RESOLVE_WMIC_EXE
-if defined wmic_exe (
-  call :LOG "Checking browser status with wmic"
-  "%wmic_exe%" process where "name='%browser_process_name%'" get CommandLine 2>nul | findstr /I /C:"%playr_profile_dir%" >nul
-  if not errorlevel 1 (
-    set "playr_browser_running=1"
-    exit /b 0
-  )
-)
-:: Last resort: process name only. On a dedicated signage PC this is enough to stop
-:: endless respawns when command-line inspection is blocked.
-call :LOG "Checking browser status with tasklist"
-tasklist /FI "IMAGENAME eq %browser_process_name%" 2>nul | find /I "%browser_process_name%" >nul
-if not errorlevel 1 set "playr_browser_running=1"
 exit /b 0
