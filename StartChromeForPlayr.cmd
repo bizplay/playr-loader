@@ -253,7 +253,12 @@ if defined response (
 if "%reboot_command%"=="%watchdog_response%" (
   call :LOG "Reboot command received from server"
   echo Rebooting the device in 30 seconds...
-  shutdown /r /t 30
+  :: Wait here and restart with /t 0: any shutdown timeout above 0 makes Windows show
+  :: a "your PC is about to restart" warning on screen. /f keeps forcing apps to close,
+  :: which /t 30 implied.
+  call :WAIT_SECONDS 30
+  call :LOG "Restarting now"
+  shutdown /r /f /t 0
   exit /b 0
 ) else (
   call :LOG "Watchdog - processed server response: !watchdog_response! (from '!response!'), no reboot required"
